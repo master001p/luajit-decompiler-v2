@@ -1,30 +1,30 @@
 /*
 Requirements:
-  Visual Studio
+  macOS
+  Xcode / Clang
   C++20
-  Windows API
-  Default char is unsigned (/J)
+  Default char is unsigned (-funsigned-char)
 */
 
-#ifndef _CHAR_UNSIGNED
+#if !defined(_CHAR_UNSIGNED) && !defined(__CHAR_UNSIGNED__)
 #error Default char is not unsigned!
 #endif
-
-#pragma comment(linker, "/stack:268435456")
-#pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
-#pragma comment(lib, "shlwapi.lib")
 
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
-#include <windows.h>
-#include <conio.h>
-#include <fileapi.h>
-#include <shlwapi.h>
+#ifdef assert
+#undef assert
+#endif
 
 #define DEBUG_INFO __FUNCTION__, __FILE__, __LINE__
 
@@ -35,8 +35,52 @@ constexpr uint64_t DOUBLE_FRACTION = 0x000FFFFFFFFFFFFF;
 constexpr uint64_t DOUBLE_SPECIAL = DOUBLE_EXPONENT;
 constexpr uint64_t DOUBLE_NEGATIVE_ZERO = DOUBLE_SIGN;
 
+struct Error {
+	const std::string message;
+	const std::string filePath;
+	const std::string function;
+	const std::string source;
+	const std::string line;
+};
+
+enum class OverwriteAction {
+	Overwrite,
+	Skip,
+	Cancel
+};
+
+enum class ErrorAction {
+	Cancel,
+	Retry,
+	Continue
+};
+
+struct DecompilerOptions {
+	std::string inputPath;
+	std::string outputPath;
+	std::string extensionFilter;
+	bool forceOverwrite = false;
+	bool ignoreDebugInfo = false;
+	bool minimizeDiffs = false;
+	bool unrestrictedAscii = false;
+};
+
+struct DecompilerCallbacks {
+	std::function<void(const std::string&)> log;
+	std::function<void(double, double)> progress;
+	std::function<OverwriteAction(const std::string&)> confirmOverwrite;
+	std::function<ErrorAction(const Error&)> confirmError;
+};
+
+struct DecompilerResult {
+	bool cancelled = false;
+	uint32_t filesProcessed = 0;
+	uint32_t filesSkipped = 0;
+};
+
+DecompilerResult run_decompiler(const DecompilerOptions& options, const DecompilerCallbacks& callbacks = {});
+
 void print(const std::string& message);
-//std::string input();
 void print_progress_bar(const double& progress = 0, const double& total = 100);
 void erase_progress_bar();
 void assert(const bool& assertion, const std::string& message, const std::string& filePath, const std::string& function, const std::string& source, const uint32_t& line);
@@ -46,6 +90,6 @@ class Bytecode;
 class Ast;
 class Lua;
 
-#include "bytecode\bytecode.h"
-#include "ast\ast.h"
-#include "lua\lua.h"
+#include "bytecode/bytecode.h"
+#include "ast/ast.h"
+#include "lua/lua.h"

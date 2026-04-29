@@ -6,11 +6,20 @@ full support for gotos and stripped bytecode including locals and upvalues.
 
 ## Usage
 
-1. Head to the release section and download the latest executable.
-2. Drag and drop a valid LuaJIT bytecode file or a folder containing such files onto the exe.  
-Alternatively, run the program in a command prompt. Use `-?` to show usage and options.
-3. All successfully decompiled `.lua` files are placed by default into the `output` folder  
-located in the same directory as the exe.
+1. Build and launch the macOS app.
+2. Select a valid LuaJIT bytecode file or a folder containing such files.
+3. All successfully decompiled `.lua` files are placed by default into the `output` folder next to the selected input.
+
+## macOS Build
+
+Generate and build the Xcode project:
+
+```sh
+cmake -S . -B build-xcode -G Xcode
+cmake --build build-xcode --config Release
+```
+
+You can also open `build-xcode/LuaJITDecompiler.xcodeproj` in Xcode and build the `LuaJITDecompiler` target.
 
 Feel free to [report any issues](https://github.com/marsinator358/luajit-decompiler-v2/issues/new) you have.
 

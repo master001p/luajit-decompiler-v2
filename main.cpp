@@ -1,38 +1,11 @@
 #include "main.h"
 
-struct Error {
-	const std::string message;
-	const std::string filePath;
-	const std::string function;
-	const std::string source;
-	const std::string line;
-};
+namespace {
 
-static const HANDLE CONSOLE_OUTPUT = GetStdHandle(STD_OUTPUT_HANDLE);
-//static const HANDLE CONSOLE_INPUT = GetStdHandle(STD_INPUT_HANDLE);
-static bool isCommandLine;
-static bool isProgressBarActive = false;
-static uint32_t filesSkipped = 0;
+thread_local const DecompilerCallbacks* activeCallbacks = nullptr;
+thread_local bool isProgressBarActive = false;
 
-static struct {
-	bool showHelp = false;
-	bool silentAssertions = false;
-	bool forceOverwrite = false;
-	bool ignoreDebugInfo = false;
-	bool minimizeDiffs = false;
-	bool unrestrictedAscii = false;
-	std::string inputPath;
-	std::string outputPath;
-	std::string extensionFilter;
-} arguments;
-
-struct Directory {
-	const std::string path;
-	std::vector<Directory> folders;
-	std::vector<std::string> files;
-};
-
-static std::string string_to_lowercase(const std::string& string) {
+std::string string_to_lowercase(const std::string& string) {
 	std::string lowercaseString = string;
 
 	for (uint32_t i = lowercaseString.size(); i--;) {
@@ -43,367 +16,182 @@ static std::string string_to_lowercase(const std::string& string) {
 	return lowercaseString;
 }
 
-static void find_files_recursively(Directory& directory) {
-	WIN32_FIND_DATAA pathData;
-	HANDLE handle = FindFirstFileA((arguments.inputPath + directory.path + '*').c_str(), &pathData);
-	if (handle == INVALID_HANDLE_VALUE) return;
-
-	do {
-		if (pathData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-			if (!std::strcmp(pathData.cFileName, ".") || !std::strcmp(pathData.cFileName, "..")) continue;
-			directory.folders.emplace_back(Directory{ .path = directory.path + pathData.cFileName + "\\" });
-			find_files_recursively(directory.folders.back());
-			if (!directory.folders.back().files.size() && !directory.folders.back().folders.size()) directory.folders.pop_back();
-			continue;
-		}
-
-		if (!arguments.extensionFilter.size() || arguments.extensionFilter == string_to_lowercase(PathFindExtensionA(pathData.cFileName))) directory.files.emplace_back(pathData.cFileName);
-	} while (FindNextFileA(handle, &pathData));
-
-	FindClose(handle);
+std::string normalize_extension(std::string extension) {
+	if (extension.empty()) return extension;
+	if (extension.front() != '.') extension.insert(extension.begin(), '.');
+	return string_to_lowercase(extension);
 }
 
-static bool decompile_files_recursively(const Directory& directory) {
-	CreateDirectoryA((arguments.outputPath + directory.path).c_str(), NULL);
-	std::string outputFile;
+bool path_is_inside(const std::filesystem::path& child, const std::filesystem::path& parent) {
+	const std::filesystem::path normalizedChild = std::filesystem::weakly_canonical(child);
+	const std::filesystem::path normalizedParent = std::filesystem::weakly_canonical(parent);
+	auto childIterator = normalizedChild.begin();
+	auto parentIterator = normalizedParent.begin();
 
-	for (uint32_t i = 0; i < directory.files.size(); i++) {
-		outputFile = directory.files[i];
-		PathRemoveExtensionA(outputFile.data());
-		outputFile = outputFile.c_str();
-		outputFile += ".lua";
-
-		Bytecode bytecode(arguments.inputPath + directory.path + directory.files[i]);
-		Ast ast(bytecode, arguments.ignoreDebugInfo, arguments.minimizeDiffs);
-		Lua lua(bytecode, ast, arguments.outputPath + directory.path + outputFile, arguments.forceOverwrite, arguments.minimizeDiffs, arguments.unrestrictedAscii);
-
-		try {
-			print("--------------------\nInput file: " + bytecode.filePath + "\nReading bytecode...");
-			bytecode();
-			print("Building ast...");
-			ast();
-			print("Writing lua source...");
-			lua();
-			print("Output file: " + lua.filePath);
-		} catch (const Error& error) {
-			erase_progress_bar();
-
-			if (arguments.silentAssertions) {
-				print("\nError running " + error.function + "\nSource: " + error.source + ":" + error.line + "\n\n" + error.message);
-				filesSkipped++;
-				continue;
-			}
-
-			switch (MessageBoxA(NULL, ("Error running " + error.function + "\nSource: " + error.source + ":" + error.line + "\n\nFile: " + error.filePath + "\n\n" + error.message).c_str(),
-				PROGRAM_NAME, MB_ICONERROR | MB_CANCELTRYCONTINUE | MB_DEFBUTTON3)) {
-			case IDCANCEL:
-				return false;
-			case IDTRYAGAIN:
-				print("Retrying...");
-				i--;
-				continue;
-			case IDCONTINUE:
-				print("File skipped.");
-				filesSkipped++;
-			}
-		} catch (...) {
-			MessageBoxA(NULL, std::string("Unknown exception\n\nFile: " + bytecode.filePath).c_str(), PROGRAM_NAME, MB_ICONERROR | MB_OK);
-			throw;
-		}
-	}
-
-	for (uint32_t i = 0; i < directory.folders.size(); i++) {
-		if (!decompile_files_recursively(directory.folders[i])) return false;
+	for (; parentIterator != normalizedParent.end(); ++parentIterator, ++childIterator) {
+		if (childIterator == normalizedChild.end() || *childIterator != *parentIterator) return false;
 	}
 
 	return true;
 }
 
-static char* parse_arguments(const int& argc, char** const& argv) {
-	if (argc < 2) return nullptr;
-	arguments.inputPath = argv[1];
-#ifndef _DEBUG
-	if (!isCommandLine) return nullptr;
-#endif
-	bool isInputPathSet = true;
+struct FileJob {
+	std::filesystem::path inputPath;
+	std::filesystem::path outputPath;
+};
 
-	if (arguments.inputPath.size() && arguments.inputPath.front() == '-') {
-		arguments.inputPath.clear();
-		isInputPathSet = false;
+std::vector<FileJob> collect_file_jobs(const DecompilerOptions& options, const std::filesystem::path& inputPath, const std::filesystem::path& outputRoot) {
+	const std::string extensionFilter = normalize_extension(options.extensionFilter);
+	std::vector<FileJob> jobs;
+
+	const auto should_decompile = [&extensionFilter](const std::filesystem::path& path)->bool {
+		if (extensionFilter.empty()) return true;
+		return string_to_lowercase(path.extension().string()) == extensionFilter;
+	};
+
+	const auto output_path_for = [&outputRoot](const std::filesystem::path& relativePath)->std::filesystem::path {
+		std::filesystem::path outputPath = outputRoot / relativePath;
+		outputPath.replace_extension(".lua");
+		return outputPath;
+	};
+
+	if (std::filesystem::is_regular_file(inputPath)) {
+		if (should_decompile(inputPath)) jobs.emplace_back(FileJob{
+			.inputPath = inputPath,
+			.outputPath = output_path_for(inputPath.filename())
+		});
+		return jobs;
 	}
 
-	std::string argument;
+	for (const std::filesystem::directory_entry& entry : std::filesystem::recursive_directory_iterator(inputPath)) {
+		if (!entry.is_regular_file()) continue;
+		if (path_is_inside(entry.path(), outputRoot)) continue;
+		if (!should_decompile(entry.path())) continue;
 
-	for (uint32_t i = isInputPathSet ? 2 : 1; i < argc; i++) {
-		argument = argv[i];
+		jobs.emplace_back(FileJob{
+			.inputPath = entry.path(),
+			.outputPath = output_path_for(std::filesystem::relative(entry.path(), inputPath))
+		});
+	}
 
-		if (argument.size() >= 2 && argument.front() == '-') {
-			if (argument[1] == '-') {
-				argument = argument.c_str() + 2;
+	return jobs;
+}
 
-				if (argument == "extension") {
-					if (i <= argc - 2) {
-						i++;
-						arguments.extensionFilter = argv[i];
-						continue;
-					}
-				} else if (argument == "force_overwrite") {
-					arguments.forceOverwrite = true;
-					continue;
-				} else if (argument == "help") {
-					arguments.showHelp = true;
-					continue;
-				} else if (argument == "ignore_debug_info") {
-					arguments.ignoreDebugInfo = true;
-					continue;
-				} else if (argument == "minimize_diffs") {
-					arguments.minimizeDiffs = true;
-					continue;
-				} else if (argument == "output") {
-					if (i <= argc - 2) {
-						i++;
-						arguments.outputPath = argv[i];
-						continue;
-					}
-				} else if (argument == "silent_assertions") {
-					arguments.silentAssertions = true;
-					continue;
-				} else if (argument == "unrestricted_ascii") {
-					arguments.unrestrictedAscii = true;
-					continue;
+std::filesystem::path default_output_root_for(const std::filesystem::path& inputPath) {
+	if (std::filesystem::is_directory(inputPath)) return inputPath / "output";
+	return inputPath.parent_path() / "output";
+}
+
+} // namespace
+
+DecompilerResult run_decompiler(const DecompilerOptions& options, const DecompilerCallbacks& callbacks) {
+	DecompilerResult result;
+	activeCallbacks = &callbacks;
+
+	try {
+		const std::filesystem::path inputPath = std::filesystem::absolute(options.inputPath);
+		const std::filesystem::path outputRoot = options.outputPath.empty()
+			? default_output_root_for(inputPath)
+			: std::filesystem::absolute(options.outputPath);
+
+		assert(std::filesystem::exists(inputPath), "Failed to open input path: " + inputPath.string(), inputPath.string(), DEBUG_INFO);
+		assert(std::filesystem::is_directory(inputPath) || std::filesystem::is_regular_file(inputPath),
+			"Input path must be a file or folder", inputPath.string(), DEBUG_INFO);
+
+		const std::vector<FileJob> jobs = collect_file_jobs(options, inputPath, outputRoot);
+		assert(jobs.size(), "No files " + (options.extensionFilter.size() ? "with extension " + normalize_extension(options.extensionFilter) + " " : "") + "found in path: " + inputPath.string(),
+			inputPath.string(), DEBUG_INFO);
+
+		for (uint32_t i = 0; i < jobs.size(); i++) {
+			const FileJob& job = jobs[i];
+			std::filesystem::create_directories(job.outputPath.parent_path());
+
+			if (!options.forceOverwrite && std::filesystem::exists(job.outputPath)) {
+				OverwriteAction action = OverwriteAction::Skip;
+				if (callbacks.confirmOverwrite) action = callbacks.confirmOverwrite(job.outputPath.string());
+
+				if (action == OverwriteAction::Cancel) {
+					result.cancelled = true;
+					break;
 				}
-			} else if (argument.size() == 2) {
-				switch (argument[1]) {
-				case 'e':
-					if (i > argc - 2) break;
-					i++;
-					arguments.extensionFilter = argv[i];
-					continue;
-				case 'f':
-					arguments.forceOverwrite = true;
-					continue;
-				case '?':
-				case 'h':
-					arguments.showHelp = true;
-					continue;
-				case 'i':
-					arguments.ignoreDebugInfo = true;
-					continue;
-				case 'm':
-					arguments.minimizeDiffs = true;
-					continue;
-				case 'o':
-					if (i > argc - 2) break;
-					i++;
-					arguments.outputPath = argv[i];
-					continue;
-				case 's':
-					arguments.silentAssertions = true;
-					continue;
-				case 'u':
-					arguments.unrestrictedAscii = true;
+
+				if (action == OverwriteAction::Skip) {
+					print("File skipped: " + job.outputPath.string());
+					result.filesSkipped++;
 					continue;
 				}
 			}
+
+			try {
+				Bytecode bytecode(job.inputPath.string());
+				Ast ast(bytecode, options.ignoreDebugInfo, options.minimizeDiffs);
+				Lua lua(bytecode, ast, job.outputPath.string(), true, options.minimizeDiffs, options.unrestrictedAscii);
+
+				print("--------------------\nInput file: " + bytecode.filePath + "\nReading bytecode...");
+				bytecode();
+				print("Building ast...");
+				ast();
+				print("Writing lua source...");
+				lua();
+				print("Output file: " + lua.filePath);
+				result.filesProcessed++;
+			} catch (const Error& error) {
+				erase_progress_bar();
+
+				ErrorAction action = callbacks.confirmError ? callbacks.confirmError(error) : ErrorAction::Continue;
+
+				if (action == ErrorAction::Cancel) {
+					result.cancelled = true;
+					break;
+				}
+
+				if (action == ErrorAction::Retry) {
+					print("Retrying...");
+					i--;
+					continue;
+				}
+
+				print("\nError running " + error.function + "\nSource: " + error.source + ":" + error.line + "\n\n" + error.message);
+				print("File skipped.");
+				result.filesSkipped++;
+			}
 		}
 
-		return argv[i];
-	}
-
-	return nullptr;
-}
-
-static void wait_for_exit() {
-	if (isCommandLine) return;
-	print("Press any key to exit.");
-
-	while (!_kbhit()) {
-		Sleep(0);
-	};
-}
-
-int main(int argc, char* argv[]) {
-	SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
-
-	{
-		HWND window = GetConsoleWindow();
-		DWORD consoleProcessId;
-		GetWindowThreadProcessId(window, &consoleProcessId);
-#ifdef _DEBUG
-		isCommandLine = false;
-#else
-		isCommandLine = consoleProcessId != GetCurrentProcessId();
-		if (!isCommandLine) SetWindowTextA(window, PROGRAM_NAME);
-#endif
-	}
-
-	print(std::string(PROGRAM_NAME) + "\nCompiled on " + __DATE__);
-	
-	if (parse_arguments(argc, argv)) {
-		print("Invalid argument: " + std::string(parse_arguments(argc, argv)) + "\nUse -? to show usage and options.");
-		return EXIT_FAILURE;
-	}
-	
-	if (arguments.showHelp) {
-		print(
-			"Usage: luajit-decompiler-v2.exe INPUT_PATH [options]\n"
-			"\n"
-			"Available options:\n"
-			"  -h, -?, --help\t\tShow this message\n"
-			"  -o, --output OUTPUT_PATH\tOverride default output directory\n"
-			"  -e, --extension EXTENSION\tOnly decompile files with the specified extension\n"
-			"  -s, --silent_assertions\tDisable assertion error pop-up window\n"
-			"\t\t\t\t  and auto skip files that fail to decompile\n"
-			"  -f, --force_overwrite\t\tAlways overwrite existing files\n"
-			"  -i, --ignore_debug_info\tIgnore bytecode debug info\n"
-			"  -m, --minimize_diffs\t\tOptimize output formatting to help minimize diffs\n"
-			"  -u, --unrestricted_ascii\tDisable default UTF-8 encoding and string restrictions"
-		);
-		return EXIT_SUCCESS;
-	}
-	
-	if (!arguments.inputPath.size()) {
-		print("No input path specified!");
-		if (isCommandLine) return EXIT_FAILURE;
-		arguments.inputPath.resize(MAX_PATH, NULL);
-		OPENFILENAMEA dialogInfo = {
-			.lStructSize = sizeof(OPENFILENAMEA),
-			.hwndOwner = NULL,
-			.lpstrFilter = NULL,
-			.lpstrCustomFilter = NULL,
-			.lpstrFile = arguments.inputPath.data(),
-			.nMaxFile = (DWORD)arguments.inputPath.size(),
-			.lpstrFileTitle = NULL,
-			.lpstrInitialDir = NULL,
-			.lpstrTitle = PROGRAM_NAME,
-			.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST,
-			.lpstrDefExt = NULL,
-			.FlagsEx = NULL
+		print("--------------------\n" + (result.filesSkipped ? "Failed to decompile " + std::to_string(result.filesSkipped) + " file" + (result.filesSkipped > 1 ? "s" : "") + ".\n" : "") + (result.cancelled ? "Aborted!" : "Done!"));
+	} catch (const Error& error) {
+		activeCallbacks = nullptr;
+		throw error;
+	} catch (const std::exception& exception) {
+		activeCallbacks = nullptr;
+		throw Error{
+			.message = exception.what(),
+			.filePath = options.inputPath,
+			.function = __FUNCTION__,
+			.source = __FILE__,
+			.line = std::to_string(__LINE__)
 		};
-		print("Please select a valid LuaJIT bytecode file.");
-		if (!GetOpenFileNameA(&dialogInfo)) return EXIT_FAILURE;
-		arguments.inputPath = arguments.inputPath.c_str();
 	}
 
-	DWORD pathAttributes;
-
-	if (!arguments.outputPath.size()) {
-		arguments.outputPath.resize(MAX_PATH);
-		GetModuleFileNameA(NULL, arguments.outputPath.data(), arguments.outputPath.size());
-		*PathFindFileNameA(arguments.outputPath.data()) = '\x00';
-		arguments.outputPath = arguments.outputPath.c_str();
-		arguments.outputPath += "output\\";
-		arguments.outputPath.shrink_to_fit();
-	} else {
-		pathAttributes = GetFileAttributesA(arguments.outputPath.c_str());
-
-		if (pathAttributes == INVALID_FILE_ATTRIBUTES) {
-			print("Failed to open output path: " + arguments.outputPath);
-			return EXIT_FAILURE;
-		}
-
-		if (!(pathAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-			print("Output path is not a folder!");
-			return EXIT_FAILURE;
-		}
-
-		switch (arguments.outputPath.back()) {
-		case '/':
-		case '\\':
-			break;
-		default:
-			arguments.outputPath += '\\';
-			break;
-		}
-	}
-
-	if (arguments.extensionFilter.size()) {
-		if (arguments.extensionFilter.front() != '.') arguments.extensionFilter.insert(arguments.extensionFilter.begin(), '.');
-		arguments.extensionFilter = string_to_lowercase(arguments.extensionFilter);
-	}
-
-	pathAttributes = GetFileAttributesA(arguments.inputPath.c_str());
-
-	if (pathAttributes == INVALID_FILE_ATTRIBUTES) {
-		print("Failed to open input path: " + arguments.inputPath);
-		wait_for_exit();
-		return EXIT_FAILURE;
-	}
-
-	Directory root;
-
-	if (pathAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-		switch (arguments.inputPath.back()) {
-		case '/':
-		case '\\':
-			break;
-		default:
-			arguments.inputPath += '\\';
-			break;
-		}
-
-		find_files_recursively(root);
-
-		if (!root.files.size() && !root.folders.size()) {
-			print("No files " + (arguments.extensionFilter.size() ? "with extension " + arguments.extensionFilter + " " : "") + "found in path: " + arguments.inputPath);
-			wait_for_exit();
-			return EXIT_FAILURE;
-		}
-	} else {
-		root.files.emplace_back(PathFindFileNameA(arguments.inputPath.c_str()));
-		*PathFindFileNameA(arguments.inputPath.c_str()) = '\x00';
-		arguments.inputPath = arguments.inputPath.c_str();
-	}
-
-	try {
-		if (!decompile_files_recursively(root)) {
-			print("--------------------\nAborted!");
-			wait_for_exit();
-			return EXIT_FAILURE;
-		}
-	} catch (...) {
-		throw;
-	}
-
-#ifndef _DEBUG
-	print("--------------------\n" + (filesSkipped ? "Failed to decompile " + std::to_string(filesSkipped) + " file" + (filesSkipped > 1 ? "s" : "") + ".\n" : "") + "Done!");
-	wait_for_exit();
-#endif
-	return EXIT_SUCCESS;
+	activeCallbacks = nullptr;
+	return result;
 }
 
 void print(const std::string& message) {
-	WriteConsoleA(CONSOLE_OUTPUT, (message + '\n').data(), message.size() + 1, NULL, NULL);
-}
-
-/*
-std::string input() {
-	static char BUFFER[1024];
-
-	FlushConsoleInputBuffer(CONSOLE_INPUT);
-	DWORD charsRead;
-	return ReadConsoleA(CONSOLE_INPUT, BUFFER, sizeof(BUFFER), &charsRead, NULL) && charsRead > 2 ? std::string(BUFFER, charsRead - 2) : "";
-}
-*/
-
-void print_progress_bar(const double& progress, const double& total) {
-	static char PROGRESS_BAR[] = "\r[====================]";
-
-	const uint8_t threshold = std::round(20 / total * progress);
-
-	for (uint8_t i = 20; i--;) {
-		PROGRESS_BAR[i + 2] = i < threshold ? '=' : ' ';
+	if (activeCallbacks && activeCallbacks->log) {
+		activeCallbacks->log(message + '\n');
+		return;
 	}
 
-	WriteConsoleA(CONSOLE_OUTPUT, PROGRESS_BAR, sizeof(PROGRESS_BAR) - 1, NULL, NULL);
+	std::cout << message << '\n';
+}
+
+void print_progress_bar(const double& progress, const double& total) {
 	isProgressBarActive = true;
+	if (activeCallbacks && activeCallbacks->progress) activeCallbacks->progress(progress, total);
 }
 
 void erase_progress_bar() {
-	static constexpr char PROGRESS_BAR_ERASER[] = "\r                      \r";
-
 	if (!isProgressBarActive) return;
-	WriteConsoleA(CONSOLE_OUTPUT, PROGRESS_BAR_ERASER, sizeof(PROGRESS_BAR_ERASER) - 1, NULL, NULL);
 	isProgressBarActive = false;
 }
 
@@ -420,7 +208,7 @@ void assert(const bool& assertion, const std::string& message, const std::string
 std::string byte_to_string(const uint8_t& byte) {
 	char string[] = "0x00";
 	uint8_t digit;
-	
+
 	for (uint8_t i = 2; i--;) {
 		digit = (byte >> i * 4) & 0xF;
 		string[3 - i] = digit >= 0xA ? 'A' + digit - 0xA : '0' + digit;
