@@ -2,6 +2,10 @@
 
 #include "main.h"
 
+static NSString* const LastInputPathKey = @"LastInputPath";
+static NSString* const LastOutputPathKey = @"LastOutputPath";
+static NSString* const LastExtensionKey = @"LastExtension";
+
 @interface AppDelegate : NSObject <NSApplicationDelegate>
 @property(strong) NSWindow* window;
 @property(strong) NSTextField* inputField;
@@ -90,7 +94,7 @@
 
 	[optionsRow addArrangedSubview:[self labelWithText:@"Extension"]];
 	self.extensionField = [[NSTextField alloc] initWithFrame:NSZeroRect];
-	self.extensionField.placeholderString = @"optional";
+	self.extensionField.placeholderString = @"luac";
 	[self.extensionField.widthAnchor constraintEqualToConstant:90].active = YES;
 	[optionsRow addArrangedSubview:self.extensionField];
 
@@ -132,11 +136,19 @@
 	self.logView.editable = NO;
 	self.logView.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular];
 	self.logView.textContainerInset = NSMakeSize(8, 8);
+	self.logView.minSize = NSMakeSize(0, 0);
+	self.logView.maxSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
+	self.logView.verticallyResizable = YES;
+	self.logView.horizontallyResizable = NO;
+	self.logView.autoresizingMask = NSViewWidthSizable;
+	self.logView.textContainer.containerSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
+	self.logView.textContainer.widthTracksTextView = YES;
 	scrollView.documentView = self.logView;
 	[root addArrangedSubview:scrollView];
 	[scrollView.heightAnchor constraintGreaterThanOrEqualToConstant:280].active = YES;
 
 	[self.window makeKeyAndOrderFront:nil];
+	[self restoreSavedPaths];
 }
 
 - (NSView*)pathRowWithLabel:(NSString*)label fieldSelector:(SEL)setter action:(SEL)action {
@@ -177,7 +189,11 @@
 	if ([panel runModal] != NSModalResponseOK) return;
 	NSString* path = panel.URL.path;
 	self.inputField.stringValue = path;
-	if (self.outputField.stringValue.length == 0) self.outputField.stringValue = [self defaultOutputPathForInput:path];
+	[[NSUserDefaults standardUserDefaults] setObject:path forKey:LastInputPathKey];
+	if (self.outputField.stringValue.length == 0) {
+		self.outputField.stringValue = [self defaultOutputPathForInput:path];
+		[[NSUserDefaults standardUserDefaults] setObject:self.outputField.stringValue forKey:LastOutputPathKey];
+	}
 }
 
 - (void)selectOutput:(id)sender {
@@ -189,7 +205,10 @@
 	panel.allowsMultipleSelection = NO;
 	panel.title = @"Select output folder";
 
-	if ([panel runModal] == NSModalResponseOK) self.outputField.stringValue = panel.URL.path;
+	if ([panel runModal] == NSModalResponseOK) {
+		self.outputField.stringValue = panel.URL.path;
+		[[NSUserDefaults standardUserDefaults] setObject:self.outputField.stringValue forKey:LastOutputPathKey];
+	}
 }
 
 - (NSString*)defaultOutputPathForInput:(NSString*)inputPath {
@@ -197,6 +216,24 @@
 	[[NSFileManager defaultManager] fileExistsAtPath:inputPath isDirectory:&isDirectory];
 	NSString* base = isDirectory ? inputPath : inputPath.stringByDeletingLastPathComponent;
 	return [base stringByAppendingPathComponent:@"output"];
+}
+
+- (void)restoreSavedPaths {
+	NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+	NSString* inputPath = [defaults stringForKey:LastInputPathKey];
+	NSString* outputPath = [defaults stringForKey:LastOutputPathKey];
+	NSString* extension = [defaults stringForKey:LastExtensionKey];
+
+	self.inputField.stringValue = inputPath ?: @"";
+	self.outputField.stringValue = outputPath ?: @"";
+	self.extensionField.stringValue = extension.length ? extension : @"luac";
+}
+
+- (void)saveCurrentSelections {
+	NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+	[defaults setObject:self.inputField.stringValue forKey:LastInputPathKey];
+	[defaults setObject:self.outputField.stringValue forKey:LastOutputPathKey];
+	[defaults setObject:self.extensionField.stringValue.length ? self.extensionField.stringValue : @"luac" forKey:LastExtensionKey];
 }
 
 - (void)runDecompiler:(id)sender {
@@ -207,10 +244,13 @@
 	}
 
 	if (self.outputField.stringValue.length == 0) self.outputField.stringValue = [self defaultOutputPathForInput:self.inputField.stringValue];
+	if (self.extensionField.stringValue.length == 0) self.extensionField.stringValue = @"luac";
+	[self saveCurrentSelections];
 
 	self.runButton.enabled = NO;
 	self.logView.string = @"";
 	self.progressIndicator.doubleValue = 0;
+	[self appendLog:@"Starting decompile...\n"];
 
 	DecompilerOptions options;
 	options.inputPath = self.inputField.stringValue.UTF8String;
@@ -239,6 +279,7 @@
 			__block OverwriteAction action = OverwriteAction::Skip;
 			NSString* path = [NSString stringWithUTF8String:filePath.c_str()];
 			dispatch_sync(dispatch_get_main_queue(), ^{
+				[self appendLog:[NSString stringWithFormat:@"Waiting for overwrite decision: %@\n", path]];
 				NSAlert* alert = [[NSAlert alloc] init];
 				alert.messageText = @"Output file already exists";
 				alert.informativeText = path;
@@ -275,7 +316,9 @@
 			run_decompiler(options, callbacks);
 		} catch (const Error& error) {
 			NSString* message = [NSString stringWithUTF8String:error.message.c_str()];
+			NSString* logMessage = [NSString stringWithFormat:@"Error: %@\n", message];
 			dispatch_async(dispatch_get_main_queue(), ^{
+				[self appendLog:logMessage];
 				[self showMessage:message title:@"Decompiler Error"];
 			});
 		}
@@ -283,6 +326,7 @@
 		dispatch_async(dispatch_get_main_queue(), ^{
 			self.runButton.enabled = YES;
 			self.progressIndicator.doubleValue = 0;
+			[self appendLog:@"Run finished.\n"];
 		});
 	});
 }
