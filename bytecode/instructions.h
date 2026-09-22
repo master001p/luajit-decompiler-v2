@@ -110,6 +110,126 @@ struct Instruction {
 };
 
 static BC_OP get_op_type(const uint8_t& byte, const uint8_t& version) {
+	// UnityFramework's LuaJIT dispatcher has several opcode slots whose
+	// handler does not match the stock BC_VERSION_2 opcode at that byte
+	// value. All of these were confirmed by dumping the *live* dispatch
+	// table via Frida (hooking luaV_execute / sub_11ECA9C, reading
+	// *(L+0x10)+0x2E0), decompiling the resulting handler addresses in IDA,
+	// AND cross-checking every A/B/C/D operand actually used in Main.lua
+	// against each prototype's framesize/nkgc/nuv/nkn -- a register-typed
+	// field can never legally exceed framesize-1, a KGC-constant-typed
+	// field can never exceed nkgc-1, etc. See Main_LuaJIT还原问题与进展.md
+	// for the full methodology.
+	//
+	//  - byte 0x30 (stock USETN, "A<UV> = D<NUM>") actually dispatches to
+	//    the UGET handler ("A<DST> = D<UV>") in this build. Confirmed by
+	//    decompilation (`*A = **(upval_container)->value`, a pure upvalue
+	//    read) and by data (D always stays within [0, nuv-1]).
+	//  - byte 0x36 (stock GGET, AD-form "A<DST> = _ENV[D<STR>]") actually
+	//    dispatches to the ABC-form TGETS handler ("A<DST> = B<VAR>[C<STR>]")
+	//    in this build. Confirmed by data: the raw two bytes after A do NOT
+	//    behave as a single combined D (that would make some Main.lua
+	//    instances index KGC constant #1793/#2058 in a 14-entry table); they
+	//    behave as two independent fields where the low byte stays within
+	//    [0, nkgc-1] and the high byte stays within [0, framesize-1] --
+	//    exactly a (C=str-const, B=table-register) pair.
+	//  - byte 0x39 (stock TGETS, ABC-form "A<DST> = B<VAR>[C<STR>]") actually
+	//    dispatches to the GGET handler ("A<DST> = _ENV[D<STR>]") in this
+	//    build -- the mirror image of the previous swap. Confirmed by data:
+	//    here the two bytes behave as a single small combined D that always
+	//    stays within [0, nkgc-1], with no separate register operand.
+	//    (Handler-wise this also lines up with IDA: dispatch[0x39] is a
+	//    2-instruction stub that JUMPOUTs into the middle of dispatch[0x36]'s
+	//    function body -- i.e. the GGET stub hardcodes the table operand
+	//    and jumps into the shared TGETS hash-lookup tail.)
+	//  - byte 0x3f (stock TSETM, AD-form "A-1[D<NUM>] <- multres") actually
+	//    dispatches to the ABC-form TSETS handler ("B<VAR>[C<STR>] = A",
+	//    *not* TSETV as originally suspected) in this build. Confirmed by
+	//    data: C repeatedly exceeds framesize-1 (up to 25 in a 14-slot
+	//    frame) but always stays within [0, nkgc-1], which is only possible
+	//    if C is a KGC string-constant index rather than a register --
+	//    i.e. TSETS, not the register-indexed TSETV.
+	//  - byte 0x32 (stock UCLO, "close upvalues for A, then goto D<JUMP>")
+	//    actually dispatches to the FNEW handler ("A<DST> = D<FUNC>") in
+	//    this build, and byte 0x33 (stock FNEW) dispatches to the real UCLO
+	//    handler -- the two are swapped. Confirmed two ways: (1) handler
+	//    disassembly -- dispatch[0x32] never branches, it calls a
+	//    create-closure runtime helper and stores the result into register
+	//    A, while dispatch[0x33] computes a classic `id + 4*(D-0x8000)`
+	//    biased jump address and branches to it; (2) data -- Main.lua has 9
+	//    prototypes (1 main chunk + 8 children) needing exactly 8
+	//    closure-creation instructions, and byte 0x32 occurs exactly 8
+	//    times, each of whose D value, read via GET_CONSTANT's *reversed*
+	//    KGC indexing (constants[size-1-D], the same scheme this VM's KSTR/
+	//    GGET/TSETS use), resolves to a distinct, correct child prototype;
+	//    byte 0x33 occurs exactly once, with D == BC_OP_JMP_BIAS (a
+	//    zero-offset/no-op jump), matching a single natural upvalue-close
+	//    point right before the function's final return.
+	//  Note the child-prototype index for this build's FNEW is read via the
+	//  same reversed KGC scheme as every other constant load here, NOT the
+	//  forward BC_KGC_CHILD_BIAS-relative scheme stock LuaJIT uses -- see
+	//  the BC_VERSION_2 branch in Ast::build_instructions (ast.cpp).
+	//  - bytes 0x04-0x09 (stock ISEQV, ISNEV, ISEQS, ISNES, ISEQN, ISNEN, i.e.
+	//    positions 4-9) are cyclically rotated by two slots within that same
+	//    6-entry block: byte 4 dispatches to the real ISEQS handler (compares
+	//    A against a KGC *string* constant via the same self+8*~D addressing
+	//    KSTR/GGET use), byte 5 to ISNES, byte 6 to ISEQN (compares against a
+	//    *number* constant), byte 7 to ISNEN, byte 8 to the real ISEQV
+	//    (compares A against D as two plain *registers*, matching ISLT/ISGE/
+	//    etc.'s shape), and byte 9 to ISNEV. Confirmed purely by handler
+	//    disassembly -- e.g. dispatch[0x08]/[0x09] read both operands as
+	//    `*(base+8*reg)` with no string/number-constant addressing at all
+	//    (var-vs-var), while dispatch[0x04]/[0x05] read one operand via the
+	//    KGC string-constant scheme, and dispatch[0x06]/[0x07] via the KNUM
+	//    number-constant array -- there being no crash/bounds evidence
+	//    needed since none of the operands here are register-typed.
+	if (version == Bytecode::BC_VERSION_2 && byte == BC_OP_ISEQV) return BC_OP_ISEQS;
+	if (version == Bytecode::BC_VERSION_2 && byte == BC_OP_ISNEV) return BC_OP_ISNES;
+	if (version == Bytecode::BC_VERSION_2 && byte == BC_OP_ISEQS) return BC_OP_ISEQN;
+	if (version == Bytecode::BC_VERSION_2 && byte == BC_OP_ISNES) return BC_OP_ISNEN;
+	if (version == Bytecode::BC_VERSION_2 && byte == BC_OP_ISEQN) return BC_OP_ISEQV;
+	if (version == Bytecode::BC_VERSION_2 && byte == BC_OP_ISNEN) return BC_OP_ISNEV;
+	if (version == Bytecode::BC_VERSION_2 && byte == BC_OP_USETN) return BC_OP_UGET;
+	// byte 0x2f (stock USETS, "A<UV> = D<STR>") actually dispatches to a
+	// USETP handler ("A<UV> = D<PRI>"): it writes `~(D<<47)` (KPRI's
+	// primitive-tag encoding, not a string-constant fetch) into the target
+	// upvalue via the same upvalue-container addressing UGET/USETN use.
+	if (version == Bytecode::BC_VERSION_2 && byte == BC_OP_USETS) return BC_OP_USETP;
+	if (version == Bytecode::BC_VERSION_2 && byte == BC_OP_GGET) return BC_OP_TGETS;
+	if (version == Bytecode::BC_VERSION_2 && byte == BC_OP_TGETS) return BC_OP_GGET;
+	// byte 0x37 (stock GSET, "_ENV[D<STR>] = A") actually dispatches to a
+	// TGETB-shaped handler: it reads a table from a register, then indexes
+	// its *array part* directly with a raw integer (bounds-checked against
+	// the table's array size, no hash lookup at all) and writes the result
+	// into a register -- a table GET by literal index, not a global SET.
+	if (version == Bytecode::BC_VERSION_2 && byte == BC_OP_GSET) return BC_OP_TGETB;
+	// byte 0x3c (stock TSETV, ABC-form "B[C]=A") actually dispatches to a
+	// TSETM-shaped handler: a loop that copies a whole run of consecutive
+	// stack values into a table's array part (growing it via a runtime
+	// helper if needed), which is exactly TSETM's "spread multres into
+	// table" semantic, not a single-value ABC set. Its counterpart, byte
+	// 0x3f (stock TSETM), was already found above to dispatch to TSETS
+	// instead -- i.e. TSETV and TSETM's raw bytes hold TSETM and TSETS
+	// respectively in this build, not TSETV and TSETM. get_op_type()
+	// returning TSETM here also fixes the instruction *parsing* format for
+	// free: TSETM is AD-form (unlike TSETV), so is_op_abc_format() now
+	// correctly reads its 2 trailing bytes as a combined D instead of
+	// splitting them into C/B.
+	if (version == Bytecode::BC_VERSION_2 && byte == BC_OP_TSETV) return BC_OP_TSETM;
+	if (version == Bytecode::BC_VERSION_2 && byte == BC_OP_TSETM) return BC_OP_TSETS;
+	// byte 0x3e (stock TSETB, "B[C<LIT>]=A") actually dispatches to the real
+	// TSETV handler: it dereferences C as a register (`*(base+8*C)`), tries
+	// an integer-tagged array-index fast path, and falls back to a full
+	// hash-based NEWINDEX for any other key type -- i.e. a genuine
+	// register-indexed set, not a literal one. This is the TSETV that bytes
+	// 0x3c/0x3f turned out not to be (see above). Confirmed by real data:
+	// e.g. LoginCtrl.lua builds a `messages[MessageName.X] = {...}` map via
+	// a sequence of these instructions that all share the same literal C
+	// (so decoding it as TSETB collapses every entry onto the same key);
+	// treating C as a register instead recovers the intended per-entry key.
+	if (version == Bytecode::BC_VERSION_2 && byte == BC_OP_TSETB) return BC_OP_TSETV;
+	if (version == Bytecode::BC_VERSION_2 && byte == BC_OP_UCLO) return BC_OP_FNEW;
+	if (version == Bytecode::BC_VERSION_2 && byte == BC_OP_FNEW) return BC_OP_UCLO;
 	return (BC_OP)(version == Bytecode::BC_VERSION_1 && byte >= BC_OP_ISTYPE ? (byte >= BC_OP_TGETR - 2 ? (byte >= BC_OP_TSETR - 3 ? byte + 4 : byte + 3) : byte + 2) : byte);
 }
 

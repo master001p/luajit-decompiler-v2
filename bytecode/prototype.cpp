@@ -37,8 +37,6 @@ void Bytecode::Prototype::read_instructions() {
 		switch (instructions[i].type) {
 		case BC_OP_ISTYPE:
 		case BC_OP_ISNUM:
-		case BC_OP_TGETR:
-		case BC_OP_TSETR:
 		case BC_OP_JFORI:
 		case BC_OP_IFORL:
 		case BC_OP_JFORL:

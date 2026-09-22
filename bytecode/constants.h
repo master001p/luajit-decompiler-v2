@@ -5,6 +5,8 @@ static constexpr uint8_t BC_F_BE = 0x01;
 static constexpr uint8_t BC_F_STRIP = 0x02;
 static constexpr uint8_t BC_F_FFI = 0x04;
 static constexpr uint8_t BC_F_FR2 = 0x08;
+// FNEW encodes its child-prototype constant index with this bias.
+static constexpr uint16_t BC_KGC_CHILD_BIAS = 0x8000;
 static constexpr uint8_t BC_PROTO_CHILD = 0x01;
 static constexpr uint8_t BC_PROTO_VARARG = 0x02;
 static constexpr uint8_t BC_PROTO_FFI = 0x04;

@@ -50,6 +50,10 @@ struct Function {
 		return prototype.constants[prototype.constants.size() - 1 - index];
 	}
 
+	const Bytecode::Constant& get_child_constant(const uint16_t& index) const {
+		return prototype.constants[index - Bytecode::BC_KGC_CHILD_BIAS];
+	}
+
 	const Bytecode::NumberConstant& get_number_constant(const uint16_t& index) const {
 		return prototype.numberConstants[index];
 	}
@@ -290,6 +294,9 @@ struct Function {
 		}
 
 		void begin_scope(const uint8_t& slot, const uint32_t& id) {
+			if (slot >= slotInfos.size()) {
+				std::cerr << "[DIAG] begin_scope OOB: slot=" << (int)slot << " slotInfos.size()=" << slotInfos.size() << " id=" << id << '\n';
+			}
 			if (slotInfos[slot].activeSlotScope) return;
 			slotInfos[slot].slotScopes.emplace_back(new_slot_scope());
 			slotInfos[slot].activeSlotScope = slotInfos[slot].slotScopes.back();
@@ -358,6 +365,18 @@ struct Function {
 				}
 
 				if ((*slotInfos[i].activeSlotScope)->scopeEnd < id) (*slotInfos[i].activeSlotScope)->scopeEnd = id;
+			}
+		}
+
+		// Scope reconstruction walks the bytecode backwards.  A local that is
+		// already live at the function entry has no preceding assignment that can
+		// close its active scope, so finish it at instruction zero.
+		void close_open_scopes(const uint32_t& id) {
+			for (uint8_t i = slotInfos.size(); i--;) {
+				if (slotInfos[i].isParameter || !slotInfos[i].activeSlotScope) continue;
+				(*slotInfos[i].activeSlotScope)->scopeBegin = id;
+				slotInfos[i].activeSlotScope = nullptr;
+				slotInfos[i].minScopeBegin = INVALID_ID;
 			}
 		}
 

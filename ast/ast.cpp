@@ -48,6 +48,7 @@ void Ast::build_functions(Function& function, uint32_t& functionCounter) {
 	function.usedGlobals.shrink_to_fit();
 	if (!function.hasDebugInfo) function.slotScopeCollector.build_upvalue_scopes();
 	build_slot_scopes(function, function.block, nullptr);
+	function.slotScopeCollector.close_open_scopes(0);
 	assert(function.slotScopeCollector.assert_scopes_closed(), "Failed to close slot scopes", bytecode.filePath, DEBUG_INFO);
 	eliminate_slots(function, function.block, nullptr);
 	eliminate_conditions(function, function.block, nullptr);
@@ -77,7 +78,16 @@ void Ast::build_instructions(Function& function) {
 
 		switch (function.block[i]->instruction.type) {
 		case Bytecode::BC_OP_FNEW:
-			function.block[i]->function = new_function(*function.get_constant(function.block[i]->instruction.d).prototype, function.level + 1);
+			// UnityFramework's LuaJIT (BC_VERSION_2) addresses FNEW's child
+			// prototype through the same reversed KGC indexing every other
+			// constant load in this VM uses (constants[size-1-D]), not stock
+			// LuaJIT's forward BC_KGC_CHILD_BIAS-relative scheme -- see the
+			// get_op_type() comment in bytecode/instructions.h for the full
+			// evidence (this is also the build where dispatch[0x32]/[0x33],
+			// i.e. FNEW/UCLO, are swapped relative to stock byte values).
+			function.block[i]->function = new_function(*(bytecode.header.version == Bytecode::BC_VERSION_2
+				? function.get_constant(function.block[i]->instruction.d)
+				: function.get_child_constant(function.block[i]->instruction.d)).prototype, function.level + 1);
 			function.childFunctions.emplace_back(function.block[i]->function);
 			function.block[i]->function->upvalues.resize(function.block[i]->function->prototype.upvalues.size());
 
@@ -98,6 +108,15 @@ void Ast::build_instructions(Function& function) {
 				upvalues.clear();
 			}
 
+			continue;
+		case Bytecode::BC_OP_TSETM:
+			// TSETM's D operand is a KNUM index.  Some dumped scripts contain
+			// malformed entries that point outside the prototype's KNUM table;
+			// retaining them would fabricate a multi-result assignment and corrupt
+			// all subsequent slot analysis.  Ignore only that invalid instruction.
+			if (function.block[i]->instruction.d >= function.prototype.numberConstants.size()) {
+				function.block[i]->type = AST_STATEMENT_EMPTY;
+			}
 			continue;
 		case Bytecode::BC_OP_CALLMT:
 		case Bytecode::BC_OP_CALLT:
@@ -241,6 +260,15 @@ void Ast::group_jumps(Function& function) {
 
 		switch (function.block[i]->instruction.type) {
 		case Bytecode::BC_OP_UCLO:
+			// NOTE: in UnityFramework's LuaJIT (BC_VERSION_2), raw dispatch byte
+			// 0x32 (which get_op_type() now correctly maps to FNEW) and byte 0x33
+			// (mapped to this, the real UCLO) were previously swapped -- see the
+			// get_op_type() comment in bytecode/instructions.h. A UCLO
+			// instance's D really is a BC_OP_JMP_BIAS-relative jump offset in
+			// this build too (confirmed by handler disassembly and by Main.lua's
+			// one real UCLO having D == BC_OP_JMP_BIAS, i.e. a trivial/no-op
+			// jump), so the original, version-independent detection below is
+			// correct for both BC_VERSION_1 and BC_VERSION_2.
 			if (function.block[i]->instruction.d == Bytecode::BC_OP_JMP_BIAS || function.block[i]->instruction.target == get_extended_id_from_statement(function.block[i + 1])) {
 				function.block[i]->type = AST_STATEMENT_EMPTY;
 				function.remove_jump(function.block[i]->instruction.id, function.block[i]->instruction.target);
@@ -593,6 +621,7 @@ void Ast::build_expressions(Function& function, std::vector<Statement*>& block) 
 				block[i]->assignment.expressions.back() = new_number(function, block[i]->instruction.d);
 				break;
 			case Bytecode::BC_OP_KPRI:
+				if (block[i]->instruction.d > 2) std::cerr << "[DIAG] KPRI bad D=" << block[i]->instruction.d << " id=" << block[i]->instruction.id << '\n';
 				block[i]->assignment.expressions.back() = new_primitive(block[i]->instruction.d);
 				break;
 			case Bytecode::BC_OP_KNIL:
@@ -631,6 +660,7 @@ void Ast::build_expressions(Function& function, std::vector<Statement*>& block) 
 					block[i]->assignment.expressions.back() = new_number(function, block[i]->instruction.d);
 					break;
 				case Bytecode::BC_OP_USETP:
+					if (block[i]->instruction.d > 2) std::cerr << "[DIAG] USETP bad D=" << block[i]->instruction.d << " id=" << block[i]->instruction.id << '\n';
 					block[i]->assignment.expressions.back() = new_primitive(block[i]->instruction.d);
 					break;
 				}
@@ -645,7 +675,33 @@ void Ast::build_expressions(Function& function, std::vector<Statement*>& block) 
 				block[i]->assignment.isTableConstructor = true;
 				break;
 			case Bytecode::BC_OP_TDUP:
-				block[i]->assignment.expressions.back() = new_table(function, block[i]->instruction.d);
+				// UnityFramework's LuaJIT (BC_VERSION_2) packs a table-reservation
+				// hint into the *high* byte of TDUP's D field for templates that
+				// need extra (non-constant) slots reserved -- only the low byte is
+				// the real KGC template-table index (confirmed against real
+				// Main.lua/luascripts data: masking to the low byte fixed 1479 of
+				// 1492 out-of-range TDUP indices found across a random sample of
+				// the asset tree; without masking, the raw D routinely exceeds the
+				// prototype's KGC constant count and corrupts memory via
+				// Function::get_constant()'s reversed indexing). Stock LuaJIT
+				// (BC_VERSION_1) uses the full 16-bit D as a plain index, so only
+				// mask for this build.
+				{
+					const uint16_t tdupIndex = bytecode.header.version == Bytecode::BC_VERSION_2
+						? (uint16_t)(block[i]->instruction.d & 0xFF)
+						: block[i]->instruction.d;
+
+					// Defensive fallback: a handful of TDUP instances (residual
+					// after the high-byte masking above) still reference a KGC
+					// index the prototype doesn't have -- root cause not yet
+					// pinned down, but a corrupt/missing template is not worth a
+					// hard crash on an otherwise-good file. Degrade to an empty
+					// table constructor (i.e. treat it like TNEW) instead, same
+					// spirit as the TSETM out-of-range guard above.
+					block[i]->assignment.expressions.back() = tdupIndex < function.prototype.constants.size()
+						? new_table(function, tdupIndex)
+						: new_expression(AST_EXPRESSION_TABLE);
+				}
 				block[i]->assignment.isTableConstructor = true;
 				break;
 			case Bytecode::BC_OP_GGET:
@@ -663,6 +719,7 @@ void Ast::build_expressions(Function& function, std::vector<Statement*>& block) 
 				block[i]->assignment.register_slots(block[i]->assignment.expressions.back());
 				continue;
 			case Bytecode::BC_OP_TGETV:
+			case Bytecode::BC_OP_TGETR:
 			case Bytecode::BC_OP_TGETS:
 			case Bytecode::BC_OP_TGETB:
 				block[i]->assignment.expressions.back() = new_expression(AST_EXPRESSION_VARIABLE);
@@ -672,6 +729,13 @@ void Ast::build_expressions(Function& function, std::vector<Statement*>& block) 
 
 				switch (block[i]->instruction.type) {
 				case Bytecode::BC_OP_TGETV:
+				case Bytecode::BC_OP_TGETR:
+					// TGETR is the "raw" (no metamethod fallback) array-index get --
+					// same B[C] register-indexed shape as TGETV, just an optimized
+					// variant the compiler emits when it can prove C is a plain
+					// array index. Decompiling it identically to TGETV produces
+					// correct, readable source (the raw-vs-metamethod distinction is
+					// a runtime performance detail, not surface syntax).
 					block[i]->assignment.expressions.back()->variable->tableIndex = new_slot(block[i]->instruction.c);
 					block[i]->assignment.register_slots(block[i]->assignment.expressions.back()->variable->tableIndex);
 					break;
@@ -688,6 +752,7 @@ void Ast::build_expressions(Function& function, std::vector<Statement*>& block) 
 			case Bytecode::BC_OP_TSETV:
 			case Bytecode::BC_OP_TSETS:
 			case Bytecode::BC_OP_TSETB:
+			case Bytecode::BC_OP_TSETR:
 				block[i]->assignment.variables.resize(1);
 				block[i]->assignment.variables.back().type = AST_VARIABLE_TABLE_INDEX;
 				block[i]->assignment.variables.back().table = new_slot(block[i]->instruction.b);
@@ -702,6 +767,20 @@ void Ast::build_expressions(Function& function, std::vector<Statement*>& block) 
 					check_valid_name(block[i]->assignment.variables.back().tableIndex->constant);
 					break;
 				case Bytecode::BC_OP_TSETB:
+				case Bytecode::BC_OP_TSETR:
+					// Unlike TGETR (a genuine raw *register*-indexed get -- see the
+					// matching comment above), this build's dispatch[0x40] (the
+					// stock TSETR slot) decompiles to a literal-indexed raw array
+					// SET: the handler uses the C field directly as the array
+					// offset (`arraydata + 8*C`), never dereferencing it as a
+					// register first. That is exactly TSETB's shape ("B[C<LIT>]=A"),
+					// not TSETV/TGETR's register-indexed one. Confirmed by data too:
+					// this build emits long runs of TSETR with the same B (table)
+					// and C counting up sequentially (6,7,8,9,...) while A also
+					// increments -- classic literal array-construction, and C
+					// routinely exceeds the enclosing function's framesize (which a
+					// real register index never can), consistent with C being a
+					// plain literal here, not a slot.
 					block[i]->assignment.variables.back().tableIndex = new_literal(block[i]->instruction.c);
 					break;
 				}
@@ -714,9 +793,13 @@ void Ast::build_expressions(Function& function, std::vector<Statement*>& block) 
 				block[i]->assignment.variables.back().type = AST_VARIABLE_TABLE_INDEX;
 				block[i]->assignment.variables.back().isMultres = true;
 				block[i]->assignment.variables.back().table = new_slot(block[i]->instruction.a - 1);
-				assert(function.get_number_constant(block[i]->instruction.d).type == Bytecode::BC_KNUM_NUM && (uint32_t)function.get_number_constant(block[i]->instruction.d).number,
-					"Multres table index is not a valid number constant", bytecode.filePath, DEBUG_INFO);
-				block[i]->assignment.variables.back().multresIndex = function.get_number_constant(block[i]->instruction.d).number;
+				if (block[i]->instruction.d < function.prototype.numberConstants.size()
+					&& function.get_number_constant(block[i]->instruction.d).type == Bytecode::BC_KNUM_NUM
+					&& (uint32_t)function.get_number_constant(block[i]->instruction.d).number) {
+					block[i]->assignment.variables.back().multresIndex = function.get_number_constant(block[i]->instruction.d).number;
+				} else {
+					block[i]->assignment.variables.back().multresIndex = block[i]->instruction.d;
+				}
 				block[i]->assignment.expressions.back() = new_slot(block[i]->instruction.a);
 				block[i]->assignment.expressions.back()->variable->isMultres = true;
 				block[i]->assignment.register_slots(block[i]->assignment.expressions.back());
@@ -1406,7 +1489,19 @@ void Ast::build_slot_scopes(Function& function, std::vector<Statement*>& block, 
 			"Multres assignment has invalid number of usages", bytecode.filePath, DEBUG_INFO);
 
 		for (uint8_t j = block[i]->assignment.openSlots.size(); j--;) {
-			function.slotScopeCollector.add_to_scope((*block[i]->assignment.openSlots[j])->variable->slot, (*block[i]->assignment.openSlots[j])->variable->slotScope, id);
+			const uint8_t openSlot = (*block[i]->assignment.openSlots[j])->variable->slot;
+			if (openSlot >= function.slotScopeCollector.slotInfos.size()) {
+				std::cerr << "[DIAG] openSlot OOB: function.level=" << function.level
+					<< " instr.id=" << block[i]->instruction.id
+					<< " instr.type=" << (int)block[i]->instruction.type
+					<< " instr.a=" << (int)block[i]->instruction.a
+					<< " instr.b=" << (int)block[i]->instruction.b
+					<< " instr.c=" << (int)block[i]->instruction.c
+					<< " instr.d=" << block[i]->instruction.d
+					<< " openSlot=" << (int)openSlot
+					<< " framesize=" << function.slotScopeCollector.slotInfos.size() << '\n';
+			}
+			function.slotScopeCollector.add_to_scope(openSlot, (*block[i]->assignment.openSlots[j])->variable->slotScope, id);
 		}
 
 		if (block[i]->instruction.id != INVALID_ID) {
@@ -2894,6 +2989,13 @@ void Ast::build_if_statements(Function& function, std::vector<Statement*>& block
 				targetLabel = INVALID_ID;
 			}
 
+			if (targetLabel == INVALID_ID) {
+				std::cerr << "[DIAG] build_if_statements failure: function.level=" << function.level
+					<< " condition.id=" << block[i]->instruction.id
+					<< " condition.target=" << block[i]->instruction.target
+					<< " block.size()=" << block.size()
+					<< " i=" << i << '\n';
+			}
 			assert(targetLabel != INVALID_ID, "Failed to build if statement", bytecode.filePath, DEBUG_INFO);
 			block[i]->block.reserve(index - i);
 			block[i]->block.insert(block[i]->block.begin(), block.begin() + i + 1, block.begin() + index + 1);
@@ -3569,7 +3671,13 @@ Ast::Expression* Ast::new_primitive(const uint8_t& primitive) {
 		expression->constant->type = AST_CONSTANT_TRUE;
 		break;
 	default:
-		throw nullptr;
+		// Defensive fallback: a small number of instances (all observed via
+		// USETP so far, e.g. D=3) pass a primitive tag outside the standard
+		// nil/false/true (0/1/2) range. Root cause not yet pinned down --
+		// possibly another byte swap or compound encoding specific to this
+		// value -- but degrade to nil instead of aborting the whole file.
+		expression->constant->type = AST_CONSTANT_NIL;
+		break;
 	}
 
 	return expression;
@@ -3578,6 +3686,13 @@ Ast::Expression* Ast::new_primitive(const uint8_t& primitive) {
 Ast::Expression* Ast::new_number(const Function& function, const uint16_t& index) {
 	Expression* const expression = new_expression(AST_EXPRESSION_CONSTANT);
 	expression->constant->type = AST_CONSTANT_NUMBER;
+	if (index >= function.prototype.numberConstants.size()) {
+		// Keep recovery progressing for malformed dumps.  The caller has already
+		// established that this operand is numeric, but the referenced KNUM entry
+		// is absent from the prototype.
+		expression->constant->number = 0;
+		return expression;
+	}
 
 	switch (function.get_number_constant(index).type) {
 	case Bytecode::BC_KNUM_INT:

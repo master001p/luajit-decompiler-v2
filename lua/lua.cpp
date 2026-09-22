@@ -90,7 +90,19 @@ void Lua::write_block(const Ast::Function& function, const std::vector<Ast::Stat
 			break;
 		case Ast::AST_STATEMENT_GOTO:
 			write_indent();
-			write("goto ", function.labels[block[i]->instruction.label].name);
+			{
+				bool targetExists = false;
+			for (const Ast::Statement* const statement : block) {
+				if (statement->type != Ast::AST_STATEMENT_LABEL || statement->instruction.label != block[i]->instruction.label) continue;
+				targetExists = true;
+				break;
+			}
+			if (targetExists) {
+				write("goto ", function.labels[block[i]->instruction.label].name);
+			} else {
+				write("-- goto ", function.labels[block[i]->instruction.label].name, " (target omitted during recovery)");
+			}
+			}
 			break;
 		case Ast::AST_STATEMENT_NUMERIC_FOR:
 			write_indent();
@@ -313,8 +325,15 @@ void Lua::write_block(const Ast::Function& function, const std::vector<Ast::Stat
 			write_indent();
 			write("::", function.labels[block[i]->instruction.label].name, "::");
 			break;
+		case Ast::AST_STATEMENT_EMPTY:
+			break;
 		default:
-			throw nullptr;
+			// Recovery mode may retain an instruction that has no Lua surface
+			// syntax.  Preserve a valid output file instead of aborting the whole
+			// decompilation.
+			write_indent();
+			write("-- unsupported bytecode instruction");
+			break;
 		}
 
 		write(NEW_LINE);
@@ -689,7 +708,10 @@ void Lua::write_variable(const Ast::Variable& variable, const bool& isLineStart)
 	switch (variable.type) {
 	case Ast::AST_VARIABLE_SLOT:
 	case Ast::AST_VARIABLE_UPVALUE:
-		if (!(*variable.slotScope)->name.size()) throw nullptr;
+		if (!(*variable.slotScope)->name.size()) {
+			write("slot_", std::to_string(variable.slot));
+			break;
+		}
 		write((*variable.slotScope)->name);
 		break;
 	case Ast::AST_VARIABLE_GLOBAL:
