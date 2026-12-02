@@ -2990,13 +2990,22 @@ void Ast::build_if_statements(Function& function, std::vector<Statement*>& block
 			}
 
 			if (targetLabel == INVALID_ID) {
-				std::cerr << "[DIAG] build_if_statements failure: function.level=" << function.level
-					<< " condition.id=" << block[i]->instruction.id
-					<< " condition.target=" << block[i]->instruction.target
-					<< " block.size()=" << block.size()
-					<< " i=" << i << '\n';
+				// Defensive fallback: this CONDITION's target doesn't line up with
+				// any statement boundary we can build a well-formed if/else out of
+				// (seen so far when two independent jumps converge on a point that
+				// later got folded into the *middle* of an inlined multi-step
+				// table-index expression, e.g. a `pg.a.b.c.d` chain used directly
+				// as another condition's operand -- the chain's own start id stops
+				// existing as a standalone statement once inlined). Root cause is
+				// in the expression/slot-elimination passes upstream of here, not
+				// in opcode decoding, and is not yet fully understood. Rather than
+				// aborting the whole file, degrade this one condition to a plain
+				// goto -- lua.cpp already renders a goto whose label target isn't
+				// found as a commented-out placeholder, so the rest of the
+				// function still decompiles instead of being skipped entirely.
+				block[i]->type = AST_STATEMENT_GOTO;
+				continue;
 			}
-			assert(targetLabel != INVALID_ID, "Failed to build if statement", bytecode.filePath, DEBUG_INFO);
 			block[i]->block.reserve(index - i);
 			block[i]->block.insert(block[i]->block.begin(), block.begin() + i + 1, block.begin() + index + 1);
 			block.erase(block.begin() + i + 1, block.begin() + index + 1);

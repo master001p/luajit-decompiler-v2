@@ -228,6 +228,16 @@ static BC_OP get_op_type(const uint8_t& byte, const uint8_t& version) {
 	// (so decoding it as TSETB collapses every entry onto the same key);
 	// treating C as a register instead recovers the intended per-entry key.
 	if (version == Bytecode::BC_VERSION_2 && byte == BC_OP_TSETB) return BC_OP_TSETV;
+	// byte 0x31 (stock USETP, "A<UV> = D<PRI>") actually dispatches to a
+	// second USETV-shaped handler: it writes a fully dereferenced register
+	// value (`*(base+8*D)`) into the upvalue container (same addressing as
+	// the real byte-0x2e USETV), plus an extra GC write-barrier check before
+	// the store. Real USETP would encode D directly as a 0/1/2 primitive tag
+	// with no register dereference and no barrier at all -- neither matches
+	// here. Decompiling it exactly like USETV is correct for source-level
+	// purposes; the write barrier is a runtime-only concern. (Byte 0x2e
+	// presumably covers the case the compiler can prove needs no barrier.)
+	if (version == Bytecode::BC_VERSION_2 && byte == BC_OP_USETP) return BC_OP_USETV;
 	if (version == Bytecode::BC_VERSION_2 && byte == BC_OP_UCLO) return BC_OP_FNEW;
 	if (version == Bytecode::BC_VERSION_2 && byte == BC_OP_FNEW) return BC_OP_UCLO;
 	return (BC_OP)(version == Bytecode::BC_VERSION_1 && byte >= BC_OP_ISTYPE ? (byte >= BC_OP_TGETR - 2 ? (byte >= BC_OP_TSETR - 3 ? byte + 4 : byte + 3) : byte + 2) : byte);

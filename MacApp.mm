@@ -261,7 +261,18 @@ static NSString* const LastExtensionKey = @"LastExtension";
 	options.minimizeDiffs = self.minimizeDiffsButton.state == NSControlStateValueOn;
 	options.unrestrictedAscii = self.unrestrictedAsciiButton.state == NSControlStateValueOn;
 
-	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+	// Run on a dedicated NSThread with a large explicit stack instead of
+	// dispatch_async'ing onto GCD's global queue. Several of the AST passes
+	// (e.g. Ast::eliminate_slots) recurse once per nested if/for/do block,
+	// and real scripts with deep nesting (large elseif-chain message
+	// dispatchers, for instance) can need well over the ~512KB default
+	// stack GCD's worker threads get -- that overflow shows up as a SIGBUS
+	// deep inside AST recursion with no per-file error to catch, killing
+	// the whole app. The CLI build (cli_main.cpp) runs run_decompiler() on
+	// the process's main thread instead, which defaults to an 8MB stack on
+	// macOS and doesn't hit this; giving the GUI's worker thread a
+	// comparably generous stack fixes it here too.
+	NSThread* decompileThread = [[NSThread alloc] initWithBlock:^{
 		DecompilerCallbacks callbacks;
 		callbacks.log = [self](const std::string& message) {
 			NSString* text = [NSString stringWithUTF8String:message.c_str()];
@@ -328,7 +339,9 @@ static NSString* const LastExtensionKey = @"LastExtension";
 			self.progressIndicator.doubleValue = 0;
 			[self appendLog:@"Run finished.\n"];
 		});
-	});
+	}];
+	decompileThread.stackSize = 64 * 1024 * 1024; // 64MB; must be set before -start
+	[decompileThread start];
 }
 
 - (void)appendLog:(NSString*)text {
